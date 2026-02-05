@@ -1,6 +1,6 @@
-flask
+Flask
 flask-cors
 pandas
+numpy<2
 scikit-surprise
 gunicorn
-numpy
