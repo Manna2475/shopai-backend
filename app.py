@@ -2,60 +2,50 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 import pandas as pd
 import pickle
+import numpy as np
 
 app = Flask(__name__)
-# Enable CORS so your React Frontend can access this API
-CORS(app) 
+CORS(app)
 
-# Load Model and Data once when app starts
-print("⏳ Loading Model...")
-with open('svd_model.pkl', 'rb') as f:
-    model = pickle.load(f)
-product_data = pd.read_pickle('product_data.pkl')
-print("✅ Model Loaded!")
+# Load Data
+with open("svd_model.pkl", "rb") as f:
+    corr_matrix = pickle.load(f)
+with open("product_ids.pkl", "rb") as f:
+    product_ids = pickle.load(f)
+product_data = pd.read_pickle("product_data.pkl")
 
-@app.route('/')
-def home():
-    return "The ShopAI API is Running!"
+# ---------- GET ALL PRODUCTS ----------
+@app.route("/products", methods=["GET"])
+def get_products():
+    return jsonify(product_data.head(50).to_dict(orient="records"))
 
-@app.route('/recommend', methods=['POST'])
-def recommend():
+# ---------- SEARCH & RECOMMEND ----------
+@app.route("/search", methods=["POST"])
+def search_and_reco():
+    query = request.json.get("query", "").lower()
+    
+    # Filter products based on query
+    matched = product_data[product_data['product_name'].str.lower().str.contains(query)]
+    
+    if matched.empty:
+        return jsonify({"results": [], "recommendations": []})
+
+    # Get details of the first matched product
+    target_id = matched.iloc[0]['product_id']
+    
+    # Recommendations based on similarity matrix
     try:
-        data = request.json
-        user_id = data.get('user_id')
+        idx = product_ids.index(target_id)
+        similar_indices = corr_matrix[idx].argsort()[-6:-1][::-1]
+        reco_ids = [product_ids[i] for i in similar_indices]
+        recommendations = product_data[product_data['product_id'].isin(reco_ids)]
+    except ValueError:
+        recommendations = pd.DataFrame()
 
-        if not user_id:
-            return jsonify({"error": "User ID is required"}), 400
+    return jsonify({
+        "results": matched.head(10).to_dict(orient="records"),
+        "recommendations": recommendations.to_dict(orient="records")
+    })
 
-        # Get list of all products
-        all_product_ids = product_data['product_id'].unique()
-
-        # Predict ratings for all products
-        predictions = []
-        for pid in all_product_ids:
-            pred = model.predict(user_id, pid)
-            predictions.append((pid, pred.est))
-
-        # Get top 5
-        predictions.sort(key=lambda x: x[1], reverse=True)
-        top_5 = predictions[:5]
-
-        # Fetch product details
-        results = []
-        for pid, rating in top_5:
-            # Get product info
-            item = product_data[product_data['product_id'] == pid].iloc[0]
-            results.append({
-                "product_name": item['product_name'],
-                "image": item['img_link'],
-                "price": item['discounted_price'],
-                "rating": round(rating, 2)
-            })
-
-        return jsonify(results)
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)

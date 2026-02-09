@@ -2,5 +2,7 @@ Flask
 flask-cors
 pandas
 numpy<2
-scikit-surprise
+scikit-learn
 gunicorn
+flask-jwt-extended
+werkzeug
