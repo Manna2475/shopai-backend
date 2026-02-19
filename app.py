@@ -1,7 +1,14 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
 import pickle
 import numpy as np
 
-# --- Load the Models (Put this at the top of app.py) ---
+# This is the "app" that Gunicorn is looking for!
+app = Flask(__name__)
+CORS(app) # Allows your frontend to talk to this backend
+
+print("⏳ Loading Models...")
+# --- Load the Models ---
 try:
     with open('content_model.pkl', 'rb') as f:
         content_data = pickle.load(f)
@@ -12,22 +19,25 @@ try:
         collab_data = pickle.load(f)
         item_factors = collab_data['item_factors']
         item_product_ids = list(collab_data['item_categories'])
+    print("✅ Models loaded successfully!")
 except FileNotFoundError:
-    print("Models not found. They will be generated during the Render build.")
+    print("⚠️ Models not found. They will be generated during the Render build.")
 
 # --- The Hybrid Recommendation Function ---
 def get_recommendations(target_product_id, top_n=5):
     try:
+        if target_product_id not in content_df['product_id'].values:
+            return {"error": "Product not found in database"}
+
         # 1. Get the index of the requested product
         item_idx_content = content_df[content_df['product_id'] == target_product_id].index[0]
         
         # 2. Content-Based: Find Nearest Neighbors
-        # kneighbors returns distances and indices. We grab the first array of indices.
         distances, indices = nn_model.kneighbors(
             nn_model._fit_X[item_idx_content].reshape(1, -1), 
             n_neighbors=top_n + 1
         )
-        content_recs = content_df.iloc[indices[0][1:]]['product_id'].tolist() # Skip the first one (itself)
+        content_recs = content_df.iloc[indices[0][1:]]['product_id'].tolist()
 
         # 3. Collaborative: Find similar items using SVD dot product
         collab_recs = []
@@ -35,10 +45,7 @@ def get_recommendations(target_product_id, top_n=5):
             item_idx_collab = item_product_ids.index(target_product_id)
             target_vector = item_factors[item_idx_collab]
             
-            # Calculate similarity scores across all items
             scores = np.dot(item_factors, target_vector)
-            
-            # Get top indices, ignoring the item itself
             top_collab_indices = np.argsort(scores)[::-1][1:top_n+1]
             collab_recs = [item_product_ids[i] for i in top_collab_indices]
 
@@ -51,3 +58,19 @@ def get_recommendations(target_product_id, top_n=5):
 
     except Exception as e:
         return {"error": str(e)}
+
+# --- The API Endpoint ---
+@app.route('/api/recommend', methods=['GET'])
+def recommend_api():
+    # Get the product_id from the URL (e.g., /api/recommend?product_id=B0012345)
+    product_id = request.args.get('product_id')
+    
+    if not product_id:
+        return jsonify({"error": "Please provide a product_id parameter"}), 400
+        
+    results = get_recommendations(product_id)
+    return jsonify(results)
+
+# --- Start the Server ---
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0', port=5000)
