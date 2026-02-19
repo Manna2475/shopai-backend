@@ -1,0 +1,8 @@
+Flask
+flask-cors
+pandas
+numpy<2
+scikit-learn
+gunicorn
+flask-jwt-extended
+werkzeug
