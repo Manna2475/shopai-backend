@@ -59,7 +59,31 @@ def get_recommendations(target_product_id, top_n=5):
     except Exception as e:
         return {"error": str(e)}
 
-# --- The API Endpoint ---
+# ==========================================
+# API ENDPOINTS
+# ==========================================
+
+# --- The NEW Search Endpoint ---
+@app.route('/search', methods=['GET'])
+def search_api():
+    # Gets the search term from the frontend URL (e.g., ?q=cable)
+    query = request.args.get('q', '').lower()
+    
+    if not query:
+        return jsonify({"error": "No search query provided"}), 400
+        
+    try:
+        # Find products where the name contains the search query
+        matches = content_df[content_df['product_name'].str.lower().str.contains(query, na=False)]
+        
+        # Return the top 10 matches
+        results = matches[['product_id', 'product_name']].head(10).to_dict('records')
+        return jsonify(results)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# --- The Recommend Endpoint ---
 @app.route('/api/recommend', methods=['GET'])
 def recommend_api():
     # Get the product_id from the URL (e.g., /api/recommend?product_id=B0012345)
