@@ -11,15 +11,15 @@ try:
     with open('collab_model.pkl', 'rb') as f:
         collab_data = pickle.load(f)
         item_factors = collab_data['item_factors']
-        item_asins = list(collab_data['item_categories'])
+        item_product_ids = list(collab_data['item_categories'])
 except FileNotFoundError:
     print("Models not found. They will be generated during the Render build.")
 
 # --- The Hybrid Recommendation Function ---
-def get_recommendations(product_asin, top_n=5):
+def get_recommendations(target_product_id, top_n=5):
     try:
         # 1. Get the index of the requested product
-        item_idx_content = content_df[content_df['asin'] == product_asin].index[0]
+        item_idx_content = content_df[content_df['product_id'] == target_product_id].index[0]
         
         # 2. Content-Based: Find Nearest Neighbors
         # kneighbors returns distances and indices. We grab the first array of indices.
@@ -27,12 +27,12 @@ def get_recommendations(product_asin, top_n=5):
             nn_model._fit_X[item_idx_content].reshape(1, -1), 
             n_neighbors=top_n + 1
         )
-        content_recs = content_df.iloc[indices[0][1:]]['asin'].tolist() # Skip the first one (itself)
+        content_recs = content_df.iloc[indices[0][1:]]['product_id'].tolist() # Skip the first one (itself)
 
         # 3. Collaborative: Find similar items using SVD dot product
         collab_recs = []
-        if product_asin in item_asins:
-            item_idx_collab = item_asins.index(product_asin)
+        if target_product_id in item_product_ids:
+            item_idx_collab = item_product_ids.index(target_product_id)
             target_vector = item_factors[item_idx_collab]
             
             # Calculate similarity scores across all items
@@ -40,13 +40,13 @@ def get_recommendations(product_asin, top_n=5):
             
             # Get top indices, ignoring the item itself
             top_collab_indices = np.argsort(scores)[::-1][1:top_n+1]
-            collab_recs = [item_asins[i] for i in top_collab_indices]
+            collab_recs = [item_product_ids[i] for i in top_collab_indices]
 
         # 4. Hybrid Output: Combine and remove duplicates
-        combined_asins = list(dict.fromkeys(content_recs + collab_recs))[:top_n]
+        combined_product_ids = list(dict.fromkeys(content_recs + collab_recs))[:top_n]
         
-        # Fetch the actual titles for the final output
-        final_results = content_df[content_df['asin'].isin(combined_asins)][['asin', 'title']].to_dict('records')
+        # Fetch the actual names for the final output
+        final_results = content_df[content_df['product_id'].isin(combined_product_ids)][['product_id', 'product_name']].to_dict('records')
         return final_results
 
     except Exception as e:
