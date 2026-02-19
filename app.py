@@ -26,8 +26,11 @@ try:
     # ==========================================
     # --- CRUCIAL DATA CLEANING ---
     # ==========================================
-    # Fix Images
+    # Fix Images: Split by '|' and take the first image
     full_df['img_link'] = full_df['img_link'].astype(str).apply(lambda x: x.split('|')[0] if pd.notnull(x) else "")
+    
+    # NEW FIX: Strip Amazon's dead WEBP wrapper from the URL using regex
+    full_df['img_link'] = full_df['img_link'].str.replace(r'/images/W/WEBP_[^/]+', '', regex=True)
     
     # Fix Prices so React doesn't show NaN
     if 'discounted_price' in full_df.columns:
