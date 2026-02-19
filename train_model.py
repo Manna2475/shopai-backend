@@ -1,85 +1,73 @@
 import pandas as pd
 import numpy as np
-import pickle
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import linear_kernel
-from sklearn.decomposition import TruncatedSVD # <--- For Collaborative Filtering
+from sklearn.neighbors import NearestNeighbors
+from sklearn.decomposition import TruncatedSVD
+from scipy.sparse import csr_matrix
+import pickle
+import gc
+
+print("⏳ Starting Hybrid Model Training...")
 
 # ==========================================
-# CONFIGURATION
+# 1. CONTENT-BASED MODEL (Memory Optimized)
 # ==========================================
-PRODUCT_FILE = 'ready_for_training.csv'
-INTERACTION_FILE = 'interactions.csv'
+print("⏳ Loading text data for Content-Based filtering...")
+# Load only the columns needed to save RAM
+df_content = pd.read_csv('ready_for_training.csv', usecols=['asin', 'title', 'tags'])
+df_content['tags'] = df_content['tags'].fillna('').astype(str)
 
-# ==========================================
-# 1. TRAIN CONTENT-BASED MODEL (TF-IDF)
-# ==========================================
-print("⏳ Loading Product Data...")
-try:
-    df = pd.read_csv(PRODUCT_FILE)
-    df['combined_features'] = df['product_name'] + " " + df['category'] + " " + df['about_product']
-    df['combined_features'] = df['combined_features'].fillna('')
-except FileNotFoundError:
-    print("❌ Error: Run 'convert_data.py' first!")
-    exit()
+print("⚙️ Building TF-IDF Vectorizer...")
+# max_features=5000 and dtype=float32 strictly limit memory usage under 512MB
+tfidf = TfidfVectorizer(stop_words='english', max_features=5000, dtype=np.float32)
+tfidf_matrix = tfidf.fit_transform(df_content['tags'])
 
-print("🧠 Training Content Model (TF-IDF)...")
-# Limit to 5000 features for speed
-tfidf = TfidfVectorizer(stop_words='english', max_features=5000)
-tfidf_matrix = tfidf.fit_transform(df['combined_features'])
-cosine_sim = linear_kernel(tfidf_matrix, tfidf_matrix)
+print("⚙️ Training Nearest Neighbors...")
+# NearestNeighbors uses a fraction of the RAM compared to a full Cosine Similarity matrix
+content_model = NearestNeighbors(metric='cosine', algorithm='brute')
+content_model.fit(tfidf_matrix)
 
-# Save Content Model
 print("💾 Saving Content Model...")
-with open("svd_model.pkl", "wb") as f: # Kept name 'svd_model' to match your old code, but it's Cosine Sim
-    pickle.dump(cosine_sim, f)
+with open('content_model.pkl', 'wb') as f:
+    pickle.dump({
+        'model': content_model,
+        'vectorizer': tfidf,
+        'data': df_content[['asin', 'title']]
+    }, f)
 
-# Save Product Lookup Data
-product_data = df[['product_id', 'product_name', 'category', 'discounted_price', 'actual_price', 'rating', 'rating_count', 'img_link', 'product_link']]
-product_data.to_pickle("product_data.pkl")
-with open("product_ids.pkl", "wb") as f:
-    pickle.dump(list(df['product_id']), f)
+# CRITICAL: Delete large variables and manually trigger garbage collection to free RAM
+del df_content, tfidf_matrix, content_model, tfidf
+gc.collect()
+
 
 # ==========================================
-# 2. TRAIN COLLABORATIVE MODEL (SVD)
+# 2. COLLABORATIVE MODEL (Memory Optimized)
 # ==========================================
-print("🤝 Training Collaborative Model (SVD)...")
+print("⏳ Loading interaction data for Collaborative filtering...")
+# Use float32 and category dtypes to dramatically reduce memory footprint
+dtypes = {'user_id': 'category', 'asin': 'category', 'rating': 'float32'}
+df_interactions = pd.read_csv('interactions.csv', usecols=['user_id', 'asin', 'rating'], dtype=dtypes)
 
-try:
-    interactions = pd.read_csv(INTERACTION_FILE)
-    
-    # Create Matrix: Rows = Users, Cols = Products
-    # We use a Pivot Table. Fill NaN with 0 (no interaction).
-    user_item_matrix = interactions.pivot_table(
-        index='user_id', 
-        columns='product_id', 
-        values='interaction_score'
-    ).fillna(0)
-    
-    # Dimensionality Reduction (SVD)
-    # Compresses the user behavior into 20 "latent features"
-    svd = TruncatedSVD(n_components=20, random_state=42)
-    latent_matrix = svd.fit_transform(user_item_matrix)
-    
-    # Calculate User-User Similarity Matrix
-    user_similarity = np.corrcoef(latent_matrix)
-    
-    # Save Collaborative Model
-    with open("collab_model.pkl", "wb") as f:
-        pickle.dump(user_similarity, f)
-        
-    # Save User Index (to find row number for a User ID)
-    with open("user_index.pkl", "wb") as f:
-        pickle.dump(user_item_matrix.index.tolist(), f)
-    
-    # Save Product Index (to map columns back to product IDs)
-    with open("collab_product_index.pkl", "wb") as f:
-        pickle.dump(user_item_matrix.columns.tolist(), f)
-        
-    print(f"✅ Hybrid Models Trained Successfully!")
+print("⚙️ Creating Sparse Interaction Matrix...")
+# Map strings to integers for the matrix
+user_codes = df_interactions['user_id'].cat.codes
+item_codes = df_interactions['asin'].cat.codes
 
-except Exception as e:
-    print(f"⚠️ Collaborative Training Failed (Data might be too sparse): {e}")
-    # Create empty files to prevent app crash
-    with open("collab_model.pkl", "wb") as f: pickle.dump([], f)
-    with open("user_index.pkl", "wb") as f: pickle.dump([], f)
+# A CSR Matrix only stores non-zero values, preventing memory crashes
+interaction_matrix = csr_matrix((df_interactions['rating'], (user_codes, item_codes)))
+
+
+
+print("⚙️ Training TruncatedSVD...")
+# n_components=50 extracts the most important features while keeping memory low
+svd = TruncatedSVD(n_components=50, random_state=42)
+item_factors = svd.fit_transform(interaction_matrix.T) # Transpose to get item-to-item features
+
+print("💾 Saving Collaborative Model...")
+with open('collab_model.pkl', 'wb') as f:
+    pickle.dump({
+        'item_factors': item_factors,
+        'item_categories': df_interactions['asin'].cat.categories
+    }, f)
+
+print("✅ Hybrid Models successfully trained and saved without exceeding RAM!")
