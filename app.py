@@ -1,66 +1,110 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import pandas as pd
 import pickle
 import numpy as np
+import pandas as pd
 
 app = Flask(__name__)
-CORS(app)
+CORS(app) # Allows your frontend to talk to this backend
 
 print("⏳ Loading Models and Data...")
-# Load Data
-with open("svd_model.pkl", "rb") as f:
-    corr_matrix = pickle.load(f)
-with open("product_ids.pkl", "rb") as f:
-    product_ids = pickle.load(f)
-product_data = pd.read_pickle("product_data.pkl")
+try:
+    # 1. Load the models your train_model.py ACTUALLY generated!
+    with open('content_model.pkl', 'rb') as f:
+        content_data = pickle.load(f)
+        nn_model = content_data['model']
+        content_df = content_data['data']
+
+    with open('collab_model.pkl', 'rb') as f:
+        collab_data = pickle.load(f)
+        item_factors = collab_data['item_factors']
+        item_product_ids = list(collab_data['item_categories'])
+        
+    # 2. Load the full dataset downloaded by your curl command
+    full_df = pd.read_csv('amazon.csv')
+    
+    # ==========================================
+    # --- CRUCIAL DATA CLEANING ---
+    # ==========================================
+    # Fix Images
+    full_df['img_link'] = full_df['img_link'].astype(str).apply(lambda x: x.split('|')[0] if pd.notnull(x) else "")
+    
+    # Fix Prices so React doesn't show NaN
+    if 'discounted_price' in full_df.columns:
+        full_df['discounted_price'] = full_df['discounted_price'].astype(str).str.replace('₹', '', regex=False).str.replace(',', '', regex=False)
+        full_df['discounted_price'] = pd.to_numeric(full_df['discounted_price'], errors='coerce').fillna(0)
+
+    print("✅ Models and Data loaded successfully!")
+except Exception as e:
+    print(f"⚠️ Error loading files: {e}")
+
+# --- The Recommendation Logic ---
+def get_recommendations(target_product_id, top_n=6):
+    try:
+        if target_product_id not in content_df['product_id'].values:
+            return []
+
+        item_idx_content = content_df[content_df['product_id'] == target_product_id].index[0]
+        
+        distances, indices = nn_model.kneighbors(
+            nn_model._fit_X[item_idx_content].reshape(1, -1), 
+            n_neighbors=top_n + 1
+        )
+        content_recs = content_df.iloc[indices[0][1:]]['product_id'].tolist()
+
+        collab_recs = []
+        if target_product_id in item_product_ids:
+            item_idx_collab = item_product_ids.index(target_product_id)
+            target_vector = item_factors[item_idx_collab]
+            
+            scores = np.dot(item_factors, target_vector)
+            top_collab_indices = np.argsort(scores)[::-1][1:top_n+1]
+            collab_recs = [item_product_ids[i] for i in top_collab_indices]
+
+        combined_product_ids = list(dict.fromkeys(content_recs + collab_recs))[:top_n]
+        
+        desired_columns = ['product_id', 'product_name', 'img_link', 'product_link', 'discounted_price', 'rating', 'rating_count']
+        final_results = full_df[full_df['product_id'].isin(combined_product_ids)][desired_columns].fillna("").to_dict('records')
+        return final_results
+
+    except Exception as e:
+        return []
 
 # ==========================================
-# --- CRUCIAL DATA CLEANING ---
+# API ENDPOINTS
 # ==========================================
-# 1. Split image URLs by '|' and keep only the first one
-product_data['img_link'] = product_data['img_link'].astype(str).apply(lambda x: x.split('|')[0] if pd.notnull(x) else "")
 
-# 2. Clean the prices (remove ₹ and commas) so React doesn't show NaN
-if 'discounted_price' in product_data.columns:
-    product_data['discounted_price'] = product_data['discounted_price'].astype(str).str.replace('₹', '', regex=False).str.replace(',', '', regex=False)
-    product_data['discounted_price'] = pd.to_numeric(product_data['discounted_price'], errors='coerce').fillna(0)
-print("✅ Models and Data loaded successfully!")
-
-# ---------- GET ALL PRODUCTS ----------
-@app.route("/products", methods=["GET"])
-def get_products():
-    return jsonify(product_data.head(50).to_dict(orient="records"))
-
-# ---------- SEARCH & RECOMMEND ----------
-@app.route("/search", methods=["POST"])
+@app.route('/search', methods=['POST'])
 def search_and_reco():
+    # Gets the JSON query from your new App.jsx
     query = request.json.get("query", "").lower()
     
-    # Filter products based on query
-    matched = product_data[product_data['product_name'].str.lower().str.contains(query)]
-    
-    if matched.empty:
+    if not query:
         return jsonify({"results": [], "recommendations": []})
-
-    # Get details of the first matched product
-    target_id = matched.iloc[0]['product_id']
-    
-    # Recommendations based on similarity matrix
+        
     try:
-        idx = product_ids.index(target_id)
-        # Get the top 5 similar indices
-        similar_indices = corr_matrix[idx].argsort()[-6:-1][::-1]
-        reco_ids = [product_ids[i] for i in similar_indices]
-        recommendations = product_data[product_data['product_id'].isin(reco_ids)]
-    except ValueError:
-        recommendations = pd.DataFrame()
+        # Search the database
+        matches = full_df[full_df['product_name'].str.lower().str.contains(query, na=False)]
+        
+        if matches.empty:
+            return jsonify({"results": [], "recommendations": []})
+            
+        desired_columns = ['product_id', 'product_name', 'img_link', 'product_link', 'discounted_price', 'rating', 'rating_count']
+        
+        # 1. Get Search Results (grab 30 in case some have broken Amazon links)
+        results = matches[desired_columns].head(30).fillna("").to_dict('records')
+        
+        # 2. Get Recommendations based on the FIRST search result
+        target_id = matches.iloc[0]['product_id']
+        recos = get_recommendations(target_id, top_n=6)
+        
+        # Send both back to React at the exact same time!
+        return jsonify({
+            "results": results,
+            "recommendations": recos
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-    return jsonify({
-        # Let's send 30 results instead of 10, just in case some images are dead and get hidden!
-        "results": matched.head(30).to_dict(orient="records"),
-        "recommendations": recommendations.to_dict(orient="records")
-    })
-
-if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0', port=5000)
