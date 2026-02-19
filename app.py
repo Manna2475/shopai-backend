@@ -52,8 +52,11 @@ def get_recommendations(target_product_id, top_n=5):
         # 4. Hybrid Output: Combine and remove duplicates
         combined_product_ids = list(dict.fromkeys(content_recs + collab_recs))[:top_n]
         
-        # Fetch the actual names for the final output
-        final_results = content_df[content_df['product_id'].isin(combined_product_ids)][['product_id', 'product_name']].to_dict('records')
+        # Fetch the actual names AND image links/prices for the final output
+        desired_columns = ['product_id', 'product_name', 'img_link', 'product_link', 'discounted_price', 'rating', 'rating_count']
+        available_columns = [col for col in desired_columns if col in content_df.columns]
+        
+        final_results = content_df[content_df['product_id'].isin(combined_product_ids)][available_columns].to_dict('records')
         return final_results
 
     except Exception as e:
@@ -63,7 +66,7 @@ def get_recommendations(target_product_id, top_n=5):
 # API ENDPOINTS
 # ==========================================
 
-# --- The NEW Search Endpoint ---
+# --- The Search Endpoint ---
 @app.route('/search', methods=['GET'])
 def search_api():
     # Gets the search term from the frontend URL (e.g., ?q=cable)
@@ -76,8 +79,12 @@ def search_api():
         # Find products where the name contains the search query
         matches = content_df[content_df['product_name'].str.lower().str.contains(query, na=False)]
         
+        # Make sure we send the images, links, and prices to the frontend!
+        desired_columns = ['product_id', 'product_name', 'img_link', 'product_link', 'discounted_price', 'rating', 'rating_count']
+        available_columns = [col for col in desired_columns if col in content_df.columns]
+        
         # Return the top 10 matches
-        results = matches[['product_id', 'product_name']].head(10).to_dict('records')
+        results = matches[available_columns].head(10).to_dict('records')
         return jsonify(results)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
