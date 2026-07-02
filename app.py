@@ -10,7 +10,29 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app)
+
+# CORS — explicitly allow the Authorization header so that OPTIONS preflight
+# responses include Access-Control-Allow-Headers: Authorization.
+# Without this, browsers silently block all /admin/* requests.
+# Set FRONTEND_ORIGIN in your Render environment variables for production.
+_frontend_origin = os.environ.get(
+    "FRONTEND_ORIGIN",
+    "http://localhost:5173"   # default for local dev
+)
+# Always include localhost variants for dev, plus the configured production origin.
+_allowed_origins = list({
+    "http://localhost:5173",
+    "http://localhost:5174",
+    _frontend_origin,
+})
+
+CORS(
+    app,
+    origins=_allowed_origins,
+    supports_credentials=True,
+    allow_headers=["Content-Type", "Authorization"],
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+)
 
 # Initialize Supabase
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://placeholder.supabase.co")
@@ -392,6 +414,582 @@ def get_similar_products():
     except Exception as e:
         print(f"Similar products error: {e}")
         return jsonify([])
+
+# ================================================================
+# PHASE 6 – ADMIN DASHBOARD
+# All routes below are new and do NOT modify any existing logic.
+# ================================================================
+
+import datetime
+import csv
+import io
+
+ADMIN_ROLES = ('admin', 'super_admin')
+
+def get_admin_from_request():
+    """Validates the JWT and checks that the user has an admin role.
+    Returns (user_id, email) tuple on success, or None on failure."""
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header.split(" ")[1]
+    try:
+        user_response = supabase.auth.get_user(token)
+        if not (user_response and user_response.user):
+            return None
+        user = user_response.user
+        # Check role in user_roles table
+        role_res = supabase.table("user_roles").select("role").eq("user_id", user.id).single().execute()
+        if not role_res.data or role_res.data.get("role") not in ADMIN_ROLES:
+            return None
+        return (user.id, user.email)
+    except Exception as e:
+        print(f"Admin auth error: {e}")
+        return None
+
+
+def log_audit(admin_id, admin_email, action, target_type=None, target_id=None, metadata=None):
+    """Insert an audit log record. IP/UA captured from request headers."""
+    try:
+        ip = request.headers.get("X-Forwarded-For", request.remote_addr)
+        ua = request.headers.get("User-Agent")
+        supabase.table("audit_logs").insert({
+            "admin_id": admin_id,
+            "admin_email": admin_email,
+            "action": action,
+            "target_type": target_type,
+            "target_id": str(target_id) if target_id else None,
+            "metadata": metadata or {},
+            "ip_address": ip[:200] if ip else None,
+            "user_agent": ua[:500] if ua else None,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        }).execute()
+    except Exception as e:
+        print(f"Audit log error: {e}")
+
+
+def admin_required(fn):
+    """Decorator that protects a route — returns 403 if not admin."""
+    from functools import wraps
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        admin = get_admin_from_request()
+        if not admin:
+            return jsonify({"error": "Forbidden"}), 403
+        return fn(*args, admin=admin, **kwargs)
+    return wrapper
+
+
+# ── Dashboard Stats ──────────────────────────────────────────
+@app.route("/admin/stats", methods=["GET"])
+@admin_required
+def admin_stats(admin):
+    try:
+        products_count = supabase.table("products").select("product_id", count="exact").execute().count
+        wishlist_count = supabase.table("wishlist").select("id", count="exact").execute().count
+        search_count = supabase.table("search_history").select("id", count="exact").execute().count
+        viewed_count = supabase.table("recently_viewed").select("id", count="exact").execute().count
+
+        # Users count from user_roles table
+        roles_res = supabase.table("user_roles").select("user_id", count="exact").execute()
+        users_count = roles_res.count or 0
+
+        # Newest products
+        newest_products = supabase.table("products").select("product_id,product_name,category,discounted_price,rating,img_link,created_at").order("created_at", desc=True).limit(5).execute().data
+
+        # Latest searches (global, most recent)
+        latest_searches = supabase.table("search_history").select("search_query,results_count,searched_at").order("searched_at", desc=True).limit(10).execute().data
+
+        # Latest wishlist activity
+        latest_wishlist = supabase.table("wishlist").select("product_id,user_id,created_at,products(product_name)").order("created_at", desc=True).limit(10).execute().data
+
+        # Latest product views
+        latest_views = supabase.table("recently_viewed").select("product_id,user_id,viewed_at,products(product_name)").order("viewed_at", desc=True).limit(10).execute().data
+
+        return jsonify({
+            "products_count": products_count,
+            "wishlist_count": wishlist_count,
+            "search_count": search_count,
+            "viewed_count": viewed_count,
+            "users_count": users_count,
+            "newest_products": newest_products,
+            "latest_searches": latest_searches,
+            "latest_wishlist": latest_wishlist,
+            "latest_views": latest_views
+        })
+    except Exception as e:
+        print(f"Admin stats error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/top", methods=["GET"])
+@admin_required
+def admin_top(admin):
+    """Most wishlisted and most viewed products."""
+    try:
+        # Most wishlisted: count per product_id
+        wishlist_raw = supabase.table("wishlist").select("product_id").execute().data
+        wl_counts = {}
+        for row in wishlist_raw:
+            wl_counts[row["product_id"]] = wl_counts.get(row["product_id"], 0) + 1
+        top_wl_id = max(wl_counts, key=wl_counts.get) if wl_counts else None
+
+        # Most viewed
+        viewed_raw = supabase.table("recently_viewed").select("product_id").execute().data
+        v_counts = {}
+        for row in viewed_raw:
+            v_counts[row["product_id"]] = v_counts.get(row["product_id"], 0) + 1
+        top_v_id = max(v_counts, key=v_counts.get) if v_counts else None
+
+        most_wishlisted = None
+        most_viewed = None
+        if top_wl_id:
+            res = supabase.table("products").select("*").eq("product_id", top_wl_id).single().execute()
+            most_wishlisted = res.data
+            if most_wishlisted:
+                most_wishlisted["_count"] = wl_counts[top_wl_id]
+        if top_v_id:
+            res = supabase.table("products").select("*").eq("product_id", top_v_id).single().execute()
+            most_viewed = res.data
+            if most_viewed:
+                most_viewed["_count"] = v_counts[top_v_id]
+
+        return jsonify({"most_wishlisted": most_wishlisted, "most_viewed": most_viewed})
+    except Exception as e:
+        print(f"Admin top error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Product CRUD ─────────────────────────────────────────────
+@app.route("/admin/products", methods=["GET"])
+@admin_required
+def admin_list_products(admin):
+    page = int(request.args.get("page", 1))
+    limit = int(request.args.get("limit", 20))
+    offset = (page - 1) * limit
+    search = request.args.get("search", "").strip()
+    category = request.args.get("category", "").strip()
+    try:
+        q = supabase.table("products").select("*", count="exact")
+        if search:
+            q = q.ilike("product_name", f"%{search}%")
+        if category:
+            q = q.ilike("category", f"%{category}%")
+        res = q.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        return jsonify({"products": res.data, "total": res.count})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/products", methods=["POST"])
+@admin_required
+def admin_create_product(admin):
+    admin_id, admin_email = admin
+    data = request.json or {}
+    product_id = data.get("product_id", "").strip()
+    product_name = data.get("product_name", "").strip()
+    if not product_id or not product_name:
+        return jsonify({"error": "product_id and product_name are required"}), 400
+    try:
+        # Check uniqueness
+        existing = supabase.table("products").select("product_id").eq("product_id", product_id).execute()
+        if existing.data:
+            return jsonify({"error": "product_id already exists"}), 409
+        # Sanitize numeric fields
+        def safe_float(v):
+            try: return float(v) if v not in (None, "", "null") else None
+            except: return None
+        def safe_int(v):
+            try: return int(float(v)) if v not in (None, "", "null") else None
+            except: return None
+
+        record = {
+            "product_id": product_id,
+            "product_name": product_name,
+            "category": data.get("category"),
+            "discounted_price": safe_float(data.get("discounted_price")),
+            "rating": safe_float(data.get("rating")),
+            "rating_count": safe_int(data.get("rating_count")),
+            "img_link": data.get("img_link"),
+            "product_link": data.get("product_link"),
+        }
+        supabase.table("products").insert(record).execute()
+        log_audit(admin_id, admin_email, "product_created", "product", product_id, {"product_name": product_name})
+        return jsonify({"success": True}), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/products/<product_id>", methods=["PUT"])
+@admin_required
+def admin_update_product(admin, product_id):
+    admin_id, admin_email = admin
+    data = request.json or {}
+    def safe_float(v):
+        try: return float(v) if v not in (None, "", "null") else None
+        except: return None
+    def safe_int(v):
+        try: return int(float(v)) if v not in (None, "", "null") else None
+        except: return None
+    try:
+        # Fetch old values for audit
+        old = supabase.table("products").select("*").eq("product_id", product_id).single().execute()
+        updates = {
+            "product_name": data.get("product_name"),
+            "category": data.get("category"),
+            "discounted_price": safe_float(data.get("discounted_price")),
+            "rating": safe_float(data.get("rating")),
+            "rating_count": safe_int(data.get("rating_count")),
+            "img_link": data.get("img_link"),
+            "product_link": data.get("product_link"),
+        }
+        updates = {k: v for k, v in updates.items() if v is not None}
+        supabase.table("products").update(updates).eq("product_id", product_id).execute()
+        log_audit(admin_id, admin_email, "product_edited", "product", product_id, {
+            "old": old.data, "new": updates
+        })
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/products/<product_id>", methods=["DELETE"])
+@admin_required
+def admin_delete_product(admin, product_id):
+    """Confirmation is enforced on the frontend. Backend performs a hard delete
+    since the schema has no soft-delete column. Audit log captures the full record."""
+    admin_id, admin_email = admin
+    try:
+        old = supabase.table("products").select("*").eq("product_id", product_id).single().execute()
+        supabase.table("products").delete().eq("product_id", product_id).execute()
+        log_audit(admin_id, admin_email, "product_deleted", "product", product_id, {"deleted_record": old.data})
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Category Management ───────────────────────────────────────
+@app.route("/admin/categories", methods=["GET"])
+@admin_required
+def admin_list_categories(admin):
+    try:
+        res = supabase.table("products").select("category").execute()
+        cats = set()
+        for row in res.data:
+            if row.get("category"):
+                base = row["category"].split("|")[0].strip()
+                cats.add(base)
+        return jsonify(sorted(cats))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/categories/rename", methods=["POST"])
+@admin_required
+def admin_rename_category(admin):
+    admin_id, admin_email = admin
+    data = request.json or {}
+    old_name = (data.get("old_name") or "").strip()
+    new_name = (data.get("new_name") or "").strip()
+    if not old_name or not new_name:
+        return jsonify({"error": "old_name and new_name required"}), 400
+    try:
+        # Count affected products (preview already done on frontend, this is the actual update)
+        affected = supabase.table("products").select("product_id", count="exact").ilike("category", f"%{old_name}%").execute()
+        # Use ilike update — replace old_name in category string
+        res = supabase.table("products").select("product_id,category").ilike("category", f"%{old_name}%").execute()
+        for p in res.data:
+            new_cat = p["category"].replace(old_name, new_name)
+            supabase.table("products").update({"category": new_cat}).eq("product_id", p["product_id"]).execute()
+        log_audit(admin_id, admin_email, "category_renamed", "category", old_name, {
+            "old_name": old_name, "new_name": new_name, "affected_count": affected.count
+        })
+        return jsonify({"success": True, "affected": affected.count})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/categories/preview-rename", methods=["POST"])
+@admin_required
+def admin_preview_rename(admin):
+    """Returns count of affected products before committing rename."""
+    data = request.json or {}
+    old_name = (data.get("old_name") or "").strip()
+    if not old_name:
+        return jsonify({"count": 0})
+    try:
+        res = supabase.table("products").select("product_id", count="exact").ilike("category", f"%{old_name}%").execute()
+        return jsonify({"count": res.count})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/categories", methods=["DELETE"])
+@admin_required
+def admin_delete_category(admin):
+    admin_id, admin_email = admin
+    data = request.json or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name required"}), 400
+    try:
+        in_use = supabase.table("products").select("product_id", count="exact").ilike("category", f"%{name}%").execute()
+        if in_use.count and in_use.count > 0:
+            return jsonify({"error": f"Category is used by {in_use.count} products. Delete or reassign them first."}), 409
+        log_audit(admin_id, admin_email, "category_deleted", "category", name, {})
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ── CSV Import ────────────────────────────────────────────────
+REQUIRED_CSV_COLUMNS = {"product_id", "product_name"}
+
+@app.route("/admin/import/preview", methods=["POST"])
+@admin_required
+def admin_csv_preview(admin):
+    """Parse the uploaded CSV and return a preview summary WITHOUT inserting."""
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    f = request.files["file"]
+    content = f.read().decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(content))
+    columns = reader.fieldnames or []
+
+    missing = REQUIRED_CSV_COLUMNS - set(columns)
+    if missing:
+        return jsonify({"error": f"Missing required columns: {', '.join(missing)}"}), 400
+
+    rows = list(reader)
+    total = len(rows)
+    valid, duplicates_db, duplicates_csv, invalid = [], [], [], []
+    seen_ids_csv = set()
+    seen_names_csv = set()
+
+    # Fetch all existing product_ids from DB in one query
+    existing_ids_res = supabase.table("products").select("product_id").execute()
+    existing_ids = {r["product_id"] for r in existing_ids_res.data}
+
+    for i, row in enumerate(rows):
+        pid = (row.get("product_id") or "").strip()
+        pname = (row.get("product_name") or "").strip()
+        if not pid or not pname:
+            invalid.append(i + 2)  # +2 for 1-indexed + header row
+            continue
+        if pid in existing_ids:
+            duplicates_db.append(pid)
+            continue
+        if pid in seen_ids_csv or pname in seen_names_csv:
+            duplicates_csv.append(pid)
+            continue
+        seen_ids_csv.add(pid)
+        seen_names_csv.add(pname)
+        valid.append(row)
+
+    return jsonify({
+        "total_rows": total,
+        "valid_rows": len(valid),
+        "duplicate_db_rows": len(duplicates_db),
+        "duplicate_csv_rows": len(duplicates_csv),
+        "invalid_rows": len(invalid),
+        "estimated_import": len(valid),
+        "columns": columns,
+        "sample": valid[:5]  # first 5 valid rows for preview
+    })
+
+
+@app.route("/admin/import/confirm", methods=["POST"])
+@admin_required
+def admin_csv_import(admin):
+    """Perform the actual bulk insert after user confirms the preview."""
+    admin_id, admin_email = admin
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+    f = request.files["file"]
+    content = f.read().decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(content))
+
+    def safe_float(v):
+        try: return float(str(v).replace(",", "")) if v not in (None, "", "null") else None
+        except: return None
+    def safe_int(v):
+        try: return int(float(str(v).replace(",", ""))) if v not in (None, "", "null") else None
+        except: return None
+
+    rows = list(reader)
+    existing_ids_res = supabase.table("products").select("product_id").execute()
+    existing_ids = {r["product_id"] for r in existing_ids_res.data}
+
+    batch = []
+    seen_ids_csv = set()
+    seen_names_csv = set()
+    skipped = 0
+    errors = 0
+
+    for row in rows:
+        pid = (row.get("product_id") or "").strip()
+        pname = (row.get("product_name") or "").strip()
+        if not pid or not pname or pid in existing_ids or pid in seen_ids_csv or pname in seen_names_csv:
+            skipped += 1
+            continue
+        seen_ids_csv.add(pid)
+        seen_names_csv.add(pname)
+        batch.append({
+            "product_id": pid,
+            "product_name": pname,
+            "category": (row.get("category") or "").strip() or None,
+            "discounted_price": safe_float(row.get("discounted_price")),
+            "rating": safe_float(row.get("rating")),
+            "rating_count": safe_int(row.get("rating_count")),
+            "img_link": (row.get("img_link") or "").strip() or None,
+            "product_link": (row.get("product_link") or "").strip() or None,
+        })
+
+    imported = 0
+    BATCH_SIZE = 100
+    for i in range(0, len(batch), BATCH_SIZE):
+        chunk = batch[i:i + BATCH_SIZE]
+        try:
+            supabase.table("products").insert(chunk).execute()
+            imported += len(chunk)
+        except Exception as e:
+            print(f"Batch insert error at chunk {i}: {e}")
+            errors += len(chunk)
+
+    log_audit(admin_id, admin_email, "csv_imported", "import", None, {
+        "total_rows": len(rows), "imported": imported, "skipped": skipped, "errors": errors
+    })
+    return jsonify({"success": True, "imported": imported, "skipped": skipped, "errors": errors})
+
+
+# ── Analytics ─────────────────────────────────────────────────
+@app.route("/admin/analytics", methods=["GET"])
+@admin_required
+def admin_analytics(admin):
+    try:
+        res = supabase.table("products").select("category,rating,discounted_price").execute()
+        rows = res.data
+
+        cat_counts = {}
+        cat_ratings = {}
+        cat_prices = {}
+        for r in rows:
+            cat = (r.get("category") or "Unknown").split("|")[0].strip()
+            cat_counts[cat] = cat_counts.get(cat, 0) + 1
+            if r.get("rating"):
+                cat_ratings.setdefault(cat, []).append(float(r["rating"]))
+            if r.get("discounted_price"):
+                cat_prices.setdefault(cat, []).append(float(r["discounted_price"]))
+
+        top_cats = sorted(cat_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+        avg_rating = round(sum(float(r["rating"]) for r in rows if r.get("rating")) / max(sum(1 for r in rows if r.get("rating")), 1), 2)
+        avg_price = round(sum(float(r["discounted_price"]) for r in rows if r.get("discounted_price")) / max(sum(1 for r in rows if r.get("discounted_price")), 1), 2)
+
+        # Top 10 searched keywords from search_history
+        sh_res = supabase.table("search_history").select("search_query").execute()
+        kw_counts = {}
+        for row in sh_res.data:
+            q = (row.get("search_query") or "").strip().lower()
+            if q:
+                kw_counts[q] = kw_counts.get(q, 0) + 1
+        top_keywords = sorted(kw_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+
+        # Recently imported
+        recent_res = supabase.table("products").select("product_id,product_name,category,created_at").order("created_at", desc=True).limit(10).execute()
+
+        return jsonify({
+            "top_categories": [{"name": k, "count": v} for k, v in top_cats],
+            "avg_rating": avg_rating,
+            "avg_price": avg_price,
+            "top_keywords": [{"keyword": k, "count": v} for k, v in top_keywords],
+            "recently_imported": recent_res.data
+        })
+    except Exception as e:
+        print(f"Analytics error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Audit Logs ────────────────────────────────────────────────
+@app.route("/admin/audit", methods=["GET"])
+@admin_required
+def admin_audit_logs(admin):
+    page = int(request.args.get("page", 1))
+    limit = int(request.args.get("limit", 20))
+    offset = (page - 1) * limit
+    try:
+        res = supabase.table("audit_logs").select("*", count="exact").order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        return jsonify({"logs": res.data, "total": res.count})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ── Model Metadata / Retrain ──────────────────────────────────
+@app.route("/admin/model", methods=["GET"])
+@admin_required
+def admin_model_info(admin):
+    try:
+        res = supabase.table("model_metadata").select("*").order("created_at", desc=True).limit(1).execute()
+        return jsonify(res.data[0] if res.data else {})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/admin/retrain", methods=["POST"])
+@admin_required
+def admin_retrain(admin):
+    """Retraining is a manual offline process. This endpoint logs the request
+    and explains that retraining must be done server-side via train_model.py."""
+    admin_id, admin_email = admin
+    log_audit(admin_id, admin_email, "retrain_requested", "model", "svd_model", {})
+    return jsonify({
+        "success": False,
+        "message": (
+            "Retraining must be performed manually on the server. "
+            "SSH into your Render instance and run: python train_model.py. "
+            "Then redeploy the backend. Automatic retraining is intentionally disabled."
+        )
+    }), 200
+
+
+# ── Check Own Role (used by AdminRoute guard on frontend) ─────
+@app.route("/admin/me", methods=["GET", "OPTIONS"])
+def admin_me():
+    """Returns the current user's role. Any logged-in user may call this.
+    Returns 401 for missing/invalid token.
+    Returns 403 for authenticated non-admin users.
+    Returns 200 with role details for admin/super_admin.
+    """
+    # Flask-CORS handles OPTIONS automatically but we include it in methods for clarity.
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return jsonify({"authenticated": False, "role": None, "error": "Missing token"}), 401
+
+    token = auth_header.split(" ")[1]
+    try:
+        user_response = supabase.auth.get_user(token)
+        if not (user_response and user_response.user):
+            return jsonify({"authenticated": False, "role": None, "error": "Invalid token"}), 401
+
+        user = user_response.user
+        role_res = supabase.table("user_roles").select("role").eq("user_id", user.id).execute()
+        role = role_res.data[0]["role"] if role_res.data else "user"
+
+        if role not in ADMIN_ROLES:
+            return jsonify({"authenticated": True, "role": role, "error": "Forbidden"}), 403
+
+        return jsonify({
+            "authenticated": True,
+            "role": role,
+            "email": user.email,
+            "user_id": user.id
+        }), 200
+    except Exception as e:
+        print(f"admin/me error: {e}")
+        return jsonify({"authenticated": False, "role": None, "error": str(e)}), 500
+
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
