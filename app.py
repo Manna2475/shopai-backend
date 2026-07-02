@@ -38,6 +38,171 @@ def get_products():
         print(f"Error fetching products: {e}")
         return jsonify([])
 
+# ---------- PERSONALIZATION ----------
+
+def get_user_from_request():
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header.split(" ")[1]
+    try:
+        user_response = supabase.auth.get_user(token)
+        if user_response and user_response.user:
+            return user_response.user.id
+    except Exception as e:
+        print(f"Auth error: {e}")
+    return None
+
+@app.route("/wishlist", methods=["GET"])
+def get_wishlist():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    try:
+        response = supabase.table("wishlist").select("product_id, products(*)").eq("user_id", user_id).order("created_at", desc=True).execute()
+        products = [item["products"] for item in response.data if item.get("products")]
+        return jsonify(products)
+    except Exception as e:
+        print(f"Wishlist GET error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/wishlist", methods=["POST"])
+def add_wishlist():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    
+    product_id = request.json.get("product_id")
+    if not product_id:
+        return jsonify({"error": "product_id required"}), 400
+        
+    try:
+        supabase.table("wishlist").upsert({
+            "user_id": user_id,
+            "product_id": product_id
+        }, on_conflict="user_id,product_id").execute()
+        return jsonify({"success": True})
+    except Exception as e:
+        print(f"Wishlist POST error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/wishlist", methods=["DELETE"])
+def remove_wishlist():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    
+    product_id = request.args.get("product_id") or (request.json.get("product_id") if request.is_json else None)
+    if not product_id:
+        return jsonify({"error": "product_id required"}), 400
+        
+    try:
+        supabase.table("wishlist").delete().match({
+            "user_id": user_id,
+            "product_id": product_id
+        }).execute()
+        return jsonify({"success": True})
+    except Exception as e:
+        print(f"Wishlist DELETE error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/history/viewed", methods=["GET"])
+def get_recently_viewed():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    try:
+        response = supabase.table("recently_viewed").select("product_id, viewed_at, products(*)").eq("user_id", user_id).order("viewed_at", desc=True).limit(30).execute()
+        products = [item["products"] for item in response.data if item.get("products")]
+        return jsonify(products)
+    except Exception as e:
+        print(f"Recently Viewed GET error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/history/viewed", methods=["POST"])
+def add_recently_viewed():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+        
+    product_id = request.json.get("product_id")
+    if not product_id:
+        return jsonify({"error": "product_id required"}), 400
+        
+    try:
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        supabase.table("recently_viewed").upsert({
+            "user_id": user_id,
+            "product_id": product_id,
+            "viewed_at": now
+        }, on_conflict="user_id,product_id").execute()
+        
+        count_res = supabase.table("recently_viewed").select("id, viewed_at").eq("user_id", user_id).order("viewed_at", desc=True).limit(100).execute()
+        if len(count_res.data) > 30:
+            threshold = count_res.data[29]['viewed_at']
+            supabase.table("recently_viewed").delete().eq("user_id", user_id).lt("viewed_at", threshold).execute()
+            
+        return jsonify({"success": True})
+    except Exception as e:
+        print(f"Recently Viewed POST error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/history/search", methods=["GET"])
+def get_search_history():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    try:
+        response = supabase.table("search_history").select("*").eq("user_id", user_id).order("searched_at", desc=True).limit(20).execute()
+        return jsonify(response.data)
+    except Exception as e:
+        print(f"Search History GET error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/history/search", methods=["POST"])
+def add_search_history():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+        
+    query = request.json.get("query")
+    results_count = request.json.get("results_count", 0)
+    if not query:
+        return jsonify({"error": "query required"}), 400
+        
+    try:
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        supabase.table("search_history").upsert({
+            "user_id": user_id,
+            "search_query": query,
+            "results_count": results_count,
+            "searched_at": now
+        }, on_conflict="user_id,search_query").execute()
+        
+        count_res = supabase.table("search_history").select("id, searched_at").eq("user_id", user_id).order("searched_at", desc=True).limit(50).execute()
+        if len(count_res.data) > 20:
+            threshold = count_res.data[19]['searched_at']
+            supabase.table("search_history").delete().eq("user_id", user_id).lt("searched_at", threshold).execute()
+
+        return jsonify({"success": True})
+    except Exception as e:
+        print(f"Search History POST error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/history/search", methods=["DELETE"])
+def clear_search_history():
+    user_id = get_user_from_request()
+    if not user_id:
+        return jsonify({"error": "Unauthorized"}), 401
+    try:
+        supabase.table("search_history").delete().eq("user_id", user_id).execute()
+        return jsonify({"success": True})
+    except Exception as e:
+        print(f"Search History DELETE error: {e}")
+        return jsonify({"error": str(e)}), 500
+
 # ---------- SEARCH & RECOMMEND ----------
 @app.route("/search", methods=["POST"])
 def search_and_reco():
