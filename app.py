@@ -204,124 +204,140 @@ def clear_search_history():
         return jsonify({"error": str(e)}), 500
 
 # ---------- SEARCH & RECOMMEND ----------
+
+def apply_filters_and_sort(q, filters, sort_by):
+    if filters:
+        if filters.get("category"):
+            q = q.ilike("category", f"%{filters['category']}%")
+        if filters.get("min_price"):
+            try:
+                q = q.gte("discounted_price", float(filters["min_price"]))
+            except: pass
+        if filters.get("max_price"):
+            try:
+                q = q.lte("discounted_price", float(filters["max_price"]))
+            except: pass
+        if filters.get("min_rating"):
+            try:
+                q = q.gte("rating", float(filters["min_rating"]))
+            except: pass
+
+    if sort_by == "newest":
+        q = q.order("created_at", desc=True)
+    elif sort_by == "highest_rated":
+        q = q.order("rating", desc=True)
+    elif sort_by == "lowest_price":
+        q = q.order("discounted_price", desc=False)
+    elif sort_by == "highest_price":
+        q = q.order("discounted_price", desc=True)
+    elif sort_by == "most_popular":
+        q = q.order("rating_count", desc=True)
+    else:
+        q = q.order("rating_count", desc=True)
+    
+    return q
+
 @app.route("/search", methods=["POST"])
 def search_and_reco():
-    # Trim and normalize whitespace
-    query = re.sub(r'\s+', ' ', request.json.get("query", "").strip())
+    data = request.json or {}
+    query = re.sub(r'\s+', ' ', data.get("query", "").strip())
+    filters = data.get("filters", {})
+    sort_by = data.get("sort_by", "relevance")
+    page = int(data.get("page", 1))
+    limit = int(data.get("limit", 20))
+    offset = (page - 1) * limit
 
-    if not query:
-        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": ""})
+    if not query and not filters:
+        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": "", "total_count": 0})
 
     results = []
+    total_count = 0
     is_fallback = False
 
-    # 1. Substring Match (case-insensitive via ilike) ordered by rating_count for relevance
-    try:
-        response = (
-            supabase.table("products")
-            .select("*")
-            .ilike("product_name", f"%{query}%")
-            .order("rating_count", desc=True)
-            .limit(10)
-            .execute()
-        )
-        if response.data:
-            results = response.data
-    except Exception as e:
-        print(f"Substring search error: {e}")
+    def execute_query(base_q):
+        q = apply_filters_and_sort(base_q, filters, sort_by)
+        res = q.range(offset, offset + limit - 1).execute()
+        return res.data, res.count
 
-    # 2. Full-Text Search (to_tsvector via Supabase textSearch)
-    if not results:
+    if query:
+        # 1. Substring Match
         try:
-            # Build FTS query: keep only alphanumeric words and join with & (AND logic)
-            words = [w for w in re.split(r'\W+', query) if w and len(w) > 1]
-            if words:
-                # Try exact phrase first, then fallback to OR logic for partial
-                fts_and = ' & '.join(words)
-                response = supabase.table("products").select("*").text_search("fts", fts_and).limit(10).execute()
-                if response.data:
-                    results = response.data
-                else:
-                    # Try OR logic (any word) if AND yields nothing
-                    fts_or = ' | '.join(words)
-                    response = supabase.table("products").select("*").text_search("fts", fts_or).limit(10).execute()
-                    if response.data:
-                        results = response.data
+            base = supabase.table("products").select("*", count="exact").ilike("product_name", f"%{query}%")
+            data, count = execute_query(base)
+            if data:
+                results, total_count = data, count
         except Exception as e:
-            print(f"FTS search error: {e}")
+            print(f"Substring search error: {e}")
 
-    # 3. Category Match (case-insensitive) ordered by rating_count
-    if not results:
+        # 2. FTS
+        if not results:
+            try:
+                words = [w for w in re.split(r'\W+', query) if w and len(w) > 1]
+                if words:
+                    fts_and = ' & '.join(words)
+                    base = supabase.table("products").select("*", count="exact").text_search("fts", fts_and)
+                    data, count = execute_query(base)
+                    if data:
+                        results, total_count = data, count
+                    else:
+                        fts_or = ' | '.join(words)
+                        base = supabase.table("products").select("*", count="exact").text_search("fts", fts_or)
+                        data, count = execute_query(base)
+                        if data:
+                            results, total_count = data, count
+            except Exception as e:
+                print(f"FTS search error: {e}")
+
+        # 3. Category Match
+        if not results:
+            try:
+                base = supabase.table("products").select("*", count="exact").ilike("category", f"%{query}%")
+                data, count = execute_query(base)
+                if data:
+                    results, total_count = data, count
+                    is_fallback = True
+            except Exception as e:
+                print(f"Category search error: {e}")
+    else:
+        # Browsing via filters
         try:
-            response = (
-                supabase.table("products")
-                .select("*")
-                .ilike("category", f"%{query}%")
-                .order("rating_count", desc=True)
-                .limit(10)
-                .execute()
-            )
-            if response.data:
-                results = response.data
+            base = supabase.table("products").select("*", count="exact")
+            data, count = execute_query(base)
+            if data:
+                results, total_count = data, count
+        except Exception as e:
+            print(f"Filter browse error: {e}")
+
+    # 4. Fallback Popular if completely empty and no filters
+    if not results and not filters:
+        try:
+            base = supabase.table("products").select("*", count="exact")
+            data, count = execute_query(base)
+            if data:
+                results, total_count = data, count
                 is_fallback = True
         except Exception as e:
-            print(f"Category search error: {e}")
+            pass
 
-    # 4. Popular Products
     if not results:
-        try:
-            response = (
-                supabase.table("products")
-                .select("*")
-                .order("rating_count", desc=True)
-                .limit(10)
-                .execute()
-            )
-            if response.data:
-                results = response.data
-                is_fallback = True
-        except Exception as e:
-            print(f"Popular products fetch error: {e}")
+        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": query, "total_count": 0})
 
-    # 5. Recently Added Products
-    if not results:
-        try:
-            response = (
-                supabase.table("products")
-                .select("*")
-                .order("created_at", desc=True)
-                .limit(10)
-                .execute()
-            )
-            if response.data:
-                results = response.data
-                is_fallback = True
-        except Exception as e:
-            print(f"Recent products fetch error: {e}")
-
-    # If everything fails (table is empty), return empty
-    if not results:
-        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": query})
-
-    # Get details of the first matched product to drive recommendations
+    # Recommendations logic
     target_id = results[0].get('product_id')
     recommendations = []
 
-    # Recommendations using SVD if product exists in the original dataset
     if target_id and corr_matrix is not None and target_id in product_ids:
         try:
             idx = product_ids.index(target_id)
-            similar_indices = corr_matrix[idx].argsort()[-6:-1][::-1]
+            similar_indices = corr_matrix[idx].argsort()[-9:-1][::-1] # 8 products
             reco_ids = [product_ids[i] for i in similar_indices]
 
-            # Fetch recommended products from PostgreSQL
             reco_response = supabase.table("products").select("*").in_("product_id", reco_ids).execute()
             recommendations = reco_response.data
         except Exception as e:
             print(f"SVD Recommendation error: {e}")
 
-    # Fallback recommendations: Products from the same category
-    if not recommendations:
+    if len(recommendations) < 8:
         cat = results[0].get('category', '')
         if cat:
             try:
@@ -332,19 +348,50 @@ def search_and_reco():
                     .ilike("category", f"%{base_cat}%")
                     .neq("product_id", target_id)
                     .order("rating_count", desc=True)
-                    .limit(5)
+                    .limit(8)
                     .execute()
                 )
                 recommendations = reco_response.data
             except Exception as e:
-                print(f"Fallback recommendation error: {e}")
+                pass
 
     return jsonify({
         "results": results,
         "recommendations": recommendations,
         "is_fallback": is_fallback,
-        "fallback_query": query if is_fallback else ""
+        "fallback_query": query if is_fallback else "",
+        "total_count": total_count
     })
+
+@app.route("/similar", methods=["POST"])
+def get_similar_products():
+    data = request.json or {}
+    product_id = data.get("product_id")
+    category = data.get("category", "")
+    price = data.get("price")
+    title = data.get("title", "")
+    
+    if not product_id:
+        return jsonify([])
+        
+    try:
+        query = supabase.table("products").select("*").neq("product_id", product_id)
+        
+        base_cat = category.split('|')[0] if '|' in category else category
+        if base_cat:
+            query = query.ilike("category", f"%{base_cat}%")
+            
+        if price:
+            try:
+                p = float(price)
+                query = query.gte("discounted_price", p * 0.5).lte("discounted_price", p * 1.5)
+            except: pass
+            
+        response = query.order("rating_count", desc=True).limit(8).execute()
+        return jsonify(response.data)
+    except Exception as e:
+        print(f"Similar products error: {e}")
+        return jsonify([])
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
