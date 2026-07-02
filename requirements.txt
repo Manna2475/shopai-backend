@@ -6,3 +6,5 @@ scikit-learn
 gunicorn
 flask-jwt-extended
 werkzeug
+supabase
+python-dotenv
