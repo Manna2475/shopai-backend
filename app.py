@@ -1,10 +1,12 @@
 import os
 import re
+import time
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import pickle
 from supabase import create_client, Client
 from dotenv import load_dotenv
+import recommender as rec
 
 # Load environment variables
 load_dotenv()
@@ -261,59 +263,93 @@ def apply_filters_and_sort(q, filters, sort_by):
 
 @app.route("/search", methods=["POST"])
 def search_and_reco():
-    data = request.json or {}
-    query = re.sub(r'\s+', ' ', data.get("query", "").strip())
-    filters = data.get("filters", {})
-    sort_by = data.get("sort_by", "relevance")
-    page = int(data.get("page", 1))
-    limit = int(data.get("limit", 20))
-    offset = (page - 1) * limit
+    """Phase 7 – Intelligent Hybrid Search & Recommendation.
+    Backward-compatible: same request/response contract as before.
+    New optional response fields: confidence (per result), suggestions, trending.
+    """
+    t_start = time.time()
+    body = request.json or {}
+    raw_query = re.sub(r'\s+', ' ', body.get("query", "").strip())
+    filters  = body.get("filters", {})
+    sort_by  = body.get("sort_by", "relevance")
+    page     = int(body.get("page", 1))
+    limit    = int(body.get("limit", 20))
+    offset   = (page - 1) * limit
 
-    if not query and not filters:
-        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": "", "total_count": 0})
+    # ── 1. Query Normalization & Variant Expansion ─────────────
+    norm_query = rec.normalize_query(raw_query) if raw_query else ""
+    variants   = rec.expand_query_variants(raw_query) if raw_query else []
 
-    results = []
+    if not norm_query and not filters:
+        return jsonify({
+            "results": [], "recommendations": [],
+            "is_fallback": False, "fallback_query": "",
+            "total_count": 0, "suggestions": [], "trending": []
+        })
+
+    # ── 2. Personalization Context (one batch, no N+1) ─────────
+    user_id = get_user_from_request()
+    personalization_ids = None
+    top_searches = []
+
+    if user_id:
+        try:
+            wl_rows  = supabase.table("wishlist").select("product_id").eq("user_id", user_id).execute().data
+            rv_rows  = supabase.table("recently_viewed").select("product_id").eq("user_id", user_id).order("viewed_at", desc=True).limit(30).execute().data
+            sh_rows  = supabase.table("search_history").select("search_query").eq("user_id", user_id).order("searched_at", desc=True).limit(20).execute().data
+            personalization_ids = rec.build_personalization_ids(wl_rows, rv_rows, sh_rows)
+            top_searches = [r["search_query"] for r in sh_rows if r.get("search_query")]
+        except Exception as e:
+            print(f"Personalization fetch error: {e}")
+
+    # ── 3. Multi-Variant Search (tries normalized → raw → tokens) 
+    results     = []
     total_count = 0
     is_fallback = False
+    matched_variant = norm_query
 
     def execute_query(base_q):
         q = apply_filters_and_sort(base_q, filters, sort_by)
         res = q.range(offset, offset + limit - 1).execute()
-        return res.data, res.count
+        return res.data or [], (res.count or 0)
 
-    if query:
-        # 1. Substring Match
-        try:
-            base = supabase.table("products").select("*", count="exact").ilike("product_name", f"%{query}%")
-            data, count = execute_query(base)
-            if data:
-                results, total_count = data, count
-        except Exception as e:
-            print(f"Substring search error: {e}")
-
-        # 2. FTS
-        if not results:
+    if norm_query:
+        for variant in variants:
+            if results:
+                break
+            # 3a. Substring match on product name
             try:
-                words = [w for w in re.split(r'\W+', query) if w and len(w) > 1]
+                base = supabase.table("products").select("*", count="exact").ilike("product_name", f"%{variant}%")
+                data, count = execute_query(base)
+                if data:
+                    results, total_count, matched_variant = data, count, variant
+                    break
+            except Exception as e:
+                print(f"Substring error [{variant}]: {e}")
+
+            # 3b. Full-Text Search (AND then OR)
+            try:
+                words = [w for w in re.split(r'\W+', variant) if w and len(w) > 1]
                 if words:
                     fts_and = ' & '.join(words)
                     base = supabase.table("products").select("*", count="exact").text_search("fts", fts_and)
                     data, count = execute_query(base)
                     if data:
-                        results, total_count = data, count
-                    else:
-                        fts_or = ' | '.join(words)
-                        base = supabase.table("products").select("*", count="exact").text_search("fts", fts_or)
-                        data, count = execute_query(base)
-                        if data:
-                            results, total_count = data, count
+                        results, total_count, matched_variant = data, count, variant
+                        break
+                    fts_or = ' | '.join(words)
+                    base = supabase.table("products").select("*", count="exact").text_search("fts", fts_or)
+                    data, count = execute_query(base)
+                    if data:
+                        results, total_count, matched_variant = data, count, variant
+                        break
             except Exception as e:
-                print(f"FTS search error: {e}")
+                print(f"FTS error [{variant}]: {e}")
 
-        # 3. Category Match
+        # 3c. Category match (fallback within the query loop)
         if not results:
             try:
-                base = supabase.table("products").select("*", count="exact").ilike("category", f"%{query}%")
+                base = supabase.table("products").select("*", count="exact").ilike("category", f"%{norm_query}%")
                 data, count = execute_query(base)
                 if data:
                     results, total_count = data, count
@@ -321,7 +357,7 @@ def search_and_reco():
             except Exception as e:
                 print(f"Category search error: {e}")
     else:
-        # Browsing via filters
+        # Filter-only browse
         try:
             base = supabase.table("products").select("*", count="exact")
             data, count = execute_query(base)
@@ -330,7 +366,7 @@ def search_and_reco():
         except Exception as e:
             print(f"Filter browse error: {e}")
 
-    # 4. Fallback Popular if completely empty and no filters
+    # 3d. Popular fallback
     if not results and not filters:
         try:
             base = supabase.table("products").select("*", count="exact")
@@ -338,22 +374,44 @@ def search_and_reco():
             if data:
                 results, total_count = data, count
                 is_fallback = True
-        except Exception as e:
+        except Exception:
             pass
 
-    if not results:
-        return jsonify({"results": [], "recommendations": [], "is_fallback": False, "fallback_query": query, "total_count": 0})
+    # ── 4. Suggestions when no results ────────────────────────
+    suggestions = []
+    if not results and norm_query:
+        suggestions = rec.build_suggestions(norm_query, top_searches)
+        # If we still have no suggestions from history, try popular keyword list
+        if not suggestions:
+            try:
+                sh_global = supabase.table("search_history").select("search_query").order("searched_at", desc=True).limit(100).execute().data
+                global_kws = list({r["search_query"] for r in sh_global if r.get("search_query")})
+                suggestions = rec.build_suggestions(norm_query, global_kws)
+            except Exception:
+                pass
 
-    # Recommendations logic
+    if not results:
+        return jsonify({
+            "results": [], "recommendations": [],
+            "is_fallback": True, "fallback_query": raw_query,
+            "total_count": 0,
+            "suggestions": suggestions,
+            "trending": [],
+            "search_duration_ms": int((time.time() - t_start) * 1000)
+        })
+
+    # ── 5. Attach Confidence Scores ───────────────────────────
+    results = rec.attach_confidence(matched_variant, results, personalization_ids)
+
+    # ── 6. SVD Recommendations ────────────────────────────────
     target_id = results[0].get('product_id')
     recommendations = []
 
     if target_id and corr_matrix is not None and target_id in product_ids:
         try:
             idx = product_ids.index(target_id)
-            similar_indices = corr_matrix[idx].argsort()[-9:-1][::-1] # 8 products
+            similar_indices = corr_matrix[idx].argsort()[-9:-1][::-1]
             reco_ids = [product_ids[i] for i in similar_indices]
-
             reco_response = supabase.table("products").select("*").in_("product_id", reco_ids).execute()
             recommendations = reco_response.data
         except Exception as e:
@@ -374,15 +432,34 @@ def search_and_reco():
                     .execute()
                 )
                 recommendations = reco_response.data
-            except Exception as e:
+            except Exception:
                 pass
 
+    # Attach confidence to recommendations too
+    recommendations = rec.attach_confidence(matched_variant, recommendations, personalization_ids)
+
+    # ── 7. Trending (lightweight, no cron needed) ─────────────
+    trending = []
+    if page == 1:   # only on first page to avoid redundant queries
+        try:
+            wl_all = supabase.table("wishlist").select("product_id").limit(200).execute().data
+            rv_all = supabase.table("recently_viewed").select("product_id").order("viewed_at", desc=True).limit(200).execute().data
+            trending = rec.compute_trending(wl_all, rv_all, [])[:10]
+        except Exception as e:
+            print(f"Trending error: {e}")
+
+    duration_ms = int((time.time() - t_start) * 1000)
+    print(f"[search] query='{raw_query}' norm='{norm_query}' results={total_count} duration={duration_ms}ms")
+
     return jsonify({
-        "results": results,
-        "recommendations": recommendations,
-        "is_fallback": is_fallback,
-        "fallback_query": query if is_fallback else "",
-        "total_count": total_count
+        "results":          results,
+        "recommendations":  recommendations,
+        "is_fallback":      is_fallback,
+        "fallback_query":   raw_query if is_fallback else "",
+        "total_count":      total_count,
+        "suggestions":      suggestions,
+        "trending":         trending,
+        "search_duration_ms": duration_ms,
     })
 
 @app.route("/similar", methods=["POST"])
