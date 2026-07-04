@@ -8,3 +8,4 @@ flask-jwt-extended
 werkzeug
 supabase
 python-dotenv
+openpyxl

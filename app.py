@@ -500,6 +500,7 @@ def get_similar_products():
 import datetime
 import csv
 import io
+import importer as imp
 
 ADMIN_ROLES = ('admin', 'super_admin')
 
@@ -819,124 +820,147 @@ def admin_delete_category(admin):
         return jsonify({"error": str(e)}), 500
 
 
-# ── CSV Import ────────────────────────────────────────────────
-REQUIRED_CSV_COLUMNS = {"product_id", "product_name"}
+# ── Bulk Import (Phase 8) ────────────────────────────────────────────
+# Supports: CSV, Excel (.xlsx), JSON
+# Import modes: insert_only | update | upsert | replace
+# Duplicate strategies: product_id | product_name | both
 
 @app.route("/admin/import/preview", methods=["POST"])
 @admin_required
-def admin_csv_preview(admin):
-    """Parse the uploaded CSV and return a preview summary WITHOUT inserting."""
+def admin_import_preview(admin):
+    """Parse uploaded file (CSV/Excel/JSON) and return a preview summary WITHOUT inserting."""
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
-    f = request.files["file"]
-    content = f.read().decode("utf-8", errors="replace")
-    reader = csv.DictReader(io.StringIO(content))
-    columns = reader.fieldnames or []
 
-    missing = REQUIRED_CSV_COLUMNS - set(columns)
+    f = request.files["file"]
+    filename = f.filename or ""
+    mode     = request.form.get("mode", "insert_only")
+    strategy = request.form.get("strategy", "product_id")
+
+    if mode not in imp.IMPORT_MODES:
+        return jsonify({"error": f"Invalid mode. Use one of: {', '.join(imp.IMPORT_MODES)}"}), 400
+    if strategy not in imp.MATCH_STRATEGIES:
+        return jsonify({"error": f"Invalid strategy. Use one of: {', '.join(imp.MATCH_STRATEGIES)}"}), 400
+
+    # Parse file
+    rows, columns, parse_error = imp.parse_file(f, filename)
+    if parse_error:
+        return jsonify({"error": parse_error}), 400
+
+    # Check required columns
+    normalized_columns = {
+        c.strip().replace("\ufeff", "").replace("ï»¿", "").replace("\u200b", "").lower() if c else ""
+        for c in columns
+    }
+    missing = imp.REQUIRED_COLUMNS - normalized_columns
     if missing:
         return jsonify({"error": f"Missing required columns: {', '.join(missing)}"}), 400
 
-    rows = list(reader)
-    total = len(rows)
-    valid, duplicates_db, duplicates_csv, invalid = [], [], [], []
-    seen_ids_csv = set()
-    seen_names_csv = set()
+    # Load existing products for duplicate check
+    try:
+        existing_ids, existing_names = imp.build_existing_sets(supabase, strategy)
+    except Exception as e:
+        return jsonify({"error": f"DB error fetching existing products: {e}"}), 500
 
-    # Fetch all existing product_ids from DB in one query
-    existing_ids_res = supabase.table("products").select("product_id").execute()
-    existing_ids = {r["product_id"] for r in existing_ids_res.data}
-
-    for i, row in enumerate(rows):
-        pid = (row.get("product_id") or "").strip()
-        pname = (row.get("product_name") or "").strip()
-        if not pid or not pname:
-            invalid.append(i + 2)  # +2 for 1-indexed + header row
-            continue
-        if pid in existing_ids:
-            duplicates_db.append(pid)
-            continue
-        if pid in seen_ids_csv or pname in seen_names_csv:
-            duplicates_csv.append(pid)
-            continue
-        seen_ids_csv.add(pid)
-        seen_names_csv.add(pname)
-        valid.append(row)
-
-    return jsonify({
-        "total_rows": total,
-        "valid_rows": len(valid),
-        "duplicate_db_rows": len(duplicates_db),
-        "duplicate_csv_rows": len(duplicates_csv),
-        "invalid_rows": len(invalid),
-        "estimated_import": len(valid),
-        "columns": columns,
-        "sample": valid[:5]  # first 5 valid rows for preview
-    })
+    preview = imp.generate_preview(rows, existing_ids, existing_names, strategy, mode)
+    preview["columns"] = columns
+    preview["mode"]     = mode
+    preview["strategy"] = strategy
+    preview["filename"] = filename
+    return jsonify(preview)
 
 
 @app.route("/admin/import/confirm", methods=["POST"])
 @admin_required
-def admin_csv_import(admin):
-    """Perform the actual bulk insert after user confirms the preview."""
+def admin_import_confirm(admin):
+    """Execute bulk import after admin confirms the preview."""
     admin_id, admin_email = admin
+
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
+
     f = request.files["file"]
-    content = f.read().decode("utf-8", errors="replace")
-    reader = csv.DictReader(io.StringIO(content))
+    filename   = f.filename or ""
+    mode       = request.form.get("mode", "insert_only")
+    strategy   = request.form.get("strategy", "product_id")
+    chunk_size = int(request.form.get("chunk_size", imp.DEFAULT_CHUNK_SIZE))
+    chunk_size = max(10, min(chunk_size, 1000))
 
-    def safe_float(v):
-        try: return float(str(v).replace(",", "")) if v not in (None, "", "null") else None
-        except: return None
-    def safe_int(v):
-        try: return int(float(str(v).replace(",", ""))) if v not in (None, "", "null") else None
-        except: return None
+    if mode not in imp.IMPORT_MODES:
+        return jsonify({"error": "Invalid mode."}), 400
+    if strategy not in imp.MATCH_STRATEGIES:
+        return jsonify({"error": "Invalid strategy."}), 400
 
-    rows = list(reader)
-    existing_ids_res = supabase.table("products").select("product_id").execute()
-    existing_ids = {r["product_id"] for r in existing_ids_res.data}
+    rows, columns, parse_error = imp.parse_file(f, filename)
+    if parse_error:
+        return jsonify({"error": parse_error}), 400
 
-    batch = []
-    seen_ids_csv = set()
-    seen_names_csv = set()
-    skipped = 0
-    errors = 0
+    normalized_columns = {
+        c.strip().replace("\ufeff", "").replace("ï»¿", "").replace("\u200b", "").lower() if c else ""
+        for c in columns
+    }
 
-    for row in rows:
-        pid = (row.get("product_id") or "").strip()
-        pname = (row.get("product_name") or "").strip()
-        if not pid or not pname or pid in existing_ids or pid in seen_ids_csv or pname in seen_names_csv:
-            skipped += 1
-            continue
-        seen_ids_csv.add(pid)
-        seen_names_csv.add(pname)
-        batch.append({
-            "product_id": pid,
-            "product_name": pname,
-            "category": (row.get("category") or "").strip() or None,
-            "discounted_price": safe_float(row.get("discounted_price")),
-            "rating": safe_float(row.get("rating")),
-            "rating_count": safe_int(row.get("rating_count")),
-            "img_link": (row.get("img_link") or "").strip() or None,
-            "product_link": (row.get("product_link") or "").strip() or None,
-        })
+    missing = imp.REQUIRED_COLUMNS - normalized_columns
+    if missing:
+        return jsonify({"error": f"Missing required columns: {', '.join(missing)}"}), 400
 
-    imported = 0
-    BATCH_SIZE = 100
-    for i in range(0, len(batch), BATCH_SIZE):
-        chunk = batch[i:i + BATCH_SIZE]
-        try:
-            supabase.table("products").insert(chunk).execute()
-            imported += len(chunk)
-        except Exception as e:
-            print(f"Batch insert error at chunk {i}: {e}")
-            errors += len(chunk)
+    try:
+        existing_ids, existing_names = imp.build_existing_sets(supabase, strategy)
+    except Exception as e:
+        return jsonify({"error": f"DB error: {e}"}), 500
+
+    result = imp.execute_import(
+        supabase, rows, existing_ids, existing_names,
+        mode=mode, strategy=strategy, chunk_size=chunk_size
+    )
+    result.filename = filename
 
     log_audit(admin_id, admin_email, "csv_imported", "import", None, {
-        "total_rows": len(rows), "imported": imported, "skipped": skipped, "errors": errors
+        "filename": filename, "mode": mode, "strategy": strategy,
+        "total_rows": len(rows), "imported": result.imported,
+        "updated": result.updated, "skipped": result.skipped,
+        "errors": result.errors, "duration_s": result.duration_s,
     })
-    return jsonify({"success": True, "imported": imported, "skipped": skipped, "errors": errors})
+
+    try:
+        supabase.table("import_sessions").insert({
+            "admin_id":    admin_id,
+            "admin_email": admin_email,
+            "filename":    filename,
+            "mode":        mode,
+            "strategy":    strategy,
+            "total_rows":  len(rows),
+            "imported":    result.imported,
+            "updated":     result.updated,
+            "skipped":     result.skipped,
+            "errors":      result.errors,
+            "duration_s":  result.duration_s,
+            "created_at":  datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }).execute()
+    except Exception as e:
+        print(f"[import] import_sessions insert error (non-fatal): {e}")
+
+    return jsonify(result.as_dict())
+
+
+@app.route("/admin/import/history", methods=["GET"])
+@admin_required
+def admin_import_history(admin):
+    """Return paginated import session history."""
+    page   = int(request.args.get("page", 1))
+    limit  = int(request.args.get("limit", 20))
+    offset = (page - 1) * limit
+    try:
+        res = (supabase.table("import_sessions")
+               .select("*", count="exact")
+               .order("created_at", desc=True)
+               .range(offset, offset + limit - 1)
+               .execute())
+        return jsonify({"sessions": res.data, "total": res.count})
+    except Exception as e:
+        return jsonify({"sessions": [], "total": 0, "error": str(e)})
+
+
 
 
 # ── Analytics ─────────────────────────────────────────────────
