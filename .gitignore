@@ -3,3 +3,4 @@ amazon.csv
 *.pkl
 __pycache__/
 venv/
+.env
